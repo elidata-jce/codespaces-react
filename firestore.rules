@@ -1,0 +1,88 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userRole(uid) {
+      return get(/databases/$(database)/documents/users/$(uid)).data.role;
+    }
+
+    function isAdmin() {
+      return signedIn() && userRole(request.auth.uid) == 'admin';
+    }
+
+    function hasMemberAccess() {
+      return signedIn()
+          && userRole(request.auth.uid) in ['guest', 'volunteer', 'admin'];
+    }
+
+    function hasMatchingInvite(role) {
+      return request.auth.token.email != null
+          && exists(/databases/$(database)/documents/invites/$(request.auth.token.email))
+          && get(/databases/$(database)/documents/invites/$(request.auth.token.email)).data.role == role;
+    }
+
+    match /users/{uid} {
+      // Any signed-in user may get a user doc by uid (needed to render
+      // manager and volunteer names on event pages). Listing is admin-only.
+      allow get: if signedIn();
+      allow list: if isAdmin();
+
+      // Self-create: must start as 'pending' UNLESS there's a matching invite
+      // (created by an admin via the Invite User dialog) that specifies a role.
+      allow create: if signedIn()
+                    && request.auth.uid == uid
+                    && (
+                      request.resource.data.role == 'pending'
+                      || hasMatchingInvite(request.resource.data.role)
+                    );
+
+      // Self-update: any field EXCEPT role.
+      allow update: if signedIn()
+                    && request.auth.uid == uid
+                    && request.resource.data.role == resource.data.role;
+
+      // Admins can update anything, including role.
+      allow update: if isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // Admins create invites; the invitee can read and delete their own
+    // (matched by the email in their auth token == the invite doc id).
+    match /invites/{email} {
+      allow create, update, list: if isAdmin();
+      allow get, delete: if isAdmin()
+                          || (signedIn() && request.auth.token.email == email);
+    }
+
+    match /events/{eventId} {
+
+      // A volunteer may flip only their own uid in eventVolunteers on an
+      // active event. No other fields may change in this branch.
+      function isVolunteerSelfToggle() {
+        return signedIn()
+            && userRole(request.auth.uid) == 'volunteer'
+            && resource.data.status == 'active'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['eventVolunteers'])
+            && (
+              (!(request.auth.uid in resource.data.eventVolunteers)
+                && request.auth.uid in request.resource.data.eventVolunteers
+                && request.resource.data.eventVolunteers.size() == resource.data.eventVolunteers.size() + 1)
+              ||
+              (request.auth.uid in resource.data.eventVolunteers
+                && !(request.auth.uid in request.resource.data.eventVolunteers)
+                && request.resource.data.eventVolunteers.size() == resource.data.eventVolunteers.size() - 1)
+            );
+      }
+
+      allow read: if hasMemberAccess();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || isVolunteerSelfToggle();
+    }
+  }
+}
